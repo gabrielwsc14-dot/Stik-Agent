@@ -2,8 +2,8 @@
 """Assistente [DEV] — chat + agente + visão + voz + multi-provedor."""
 
 import base64
+import copy
 import difflib
-import http.client
 import json
 import mimetypes
 import os
@@ -15,11 +15,14 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-import urllib.parse
 import uuid
 import webbrowser
 from contextlib import contextmanager
 from tkinter import filedialog, font as tkfont, messagebox, simpledialog
+
+import api_router
+import stik_tools as ferramentas
+import ui_theme
 
 try:
     import speech_recognition as sr
@@ -32,80 +35,7 @@ try:
 except ImportError:
     TEM_TTS = False
 
-PROVIDERS = {
-    "nvidia": {
-        "nome": "NVIDIA (build.nvidia.com)",
-        "base_url": "https://integrate.api.nvidia.com/v1",
-        "chave_env": "NVIDIA_API_KEY",
-        "modelo_padrao": "google/gemma-4-31b-it",
-        "formato": "openai", "visao": True,
-        "como_obter": "https://build.nvidia.com",
-        "prefixo": "nvapi-",
-    },
-    "google": {
-        "nome": "Google Gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "chave_env": "GEMINI_API_KEY",
-        "modelo_padrao": "gemini-2.0-flash",
-        "formato": "openai", "visao": True,
-        "como_obter": "https://aistudio.google.com/apikey",
-        "prefixo": "AIza",
-    },
-    "openai": {
-        "nome": "OpenAI",
-        "base_url": "https://api.openai.com/v1",
-        "chave_env": "OPENAI_API_KEY",
-        "modelo_padrao": "gpt-4o-mini",
-        "formato": "openai", "visao": True,
-        "como_obter": "https://platform.openai.com/api-keys",
-        "prefixo": "sk-",
-    },
-    "anthropic": {
-        "nome": "Anthropic Claude",
-        "base_url": "https://api.anthropic.com/v1",
-        "chave_env": "ANTHROPIC_API_KEY",
-        "modelo_padrao": "claude-3-5-sonnet-latest",
-        "formato": "anthropic", "visao": True,
-        "como_obter": "https://console.anthropic.com/settings/keys",
-        "prefixo": "sk-ant-",
-    },
-    "groq": {
-        "nome": "Groq (rápido e barato)",
-        "base_url": "https://api.groq.com/openai/v1",
-        "chave_env": "GROQ_API_KEY",
-        "modelo_padrao": "llama-3.3-70b-versatile",
-        "formato": "openai", "visao": False,
-        "como_obter": "https://console.groq.com/keys",
-        "prefixo": "gsk_",
-    },
-    "deepseek": {
-        "nome": "DeepSeek",
-        "base_url": "https://api.deepseek.com/v1",
-        "chave_env": "DEEPSEEK_API_KEY",
-        "modelo_padrao": "deepseek-chat",
-        "formato": "openai", "visao": False,
-        "como_obter": "https://platform.deepseek.com/api_keys",
-        "prefixo": "sk-",
-    },
-    "openrouter": {
-        "nome": "OpenRouter (acesso a vários modelos)",
-        "base_url": "https://openrouter.ai/api/v1",
-        "chave_env": "OPENROUTER_API_KEY",
-        "modelo_padrao": "google/gemini-2.0-flash-001",
-        "formato": "openai", "visao": True,
-        "como_obter": "https://openrouter.ai/keys",
-        "prefixo": "sk-or-",
-    },
-    "ollama": {
-        "nome": "Ollama (local, sem chave)",
-        "base_url": "http://localhost:11434/v1",
-        "chave_env": "OLLAMA_API_KEY",
-        "modelo_padrao": "llama3.2",
-        "formato": "openai", "visao": False,
-        "como_obter": "https://ollama.com — instale e rode 'ollama serve'",
-        "prefixo": "",
-    },
-}
+PROVIDERS = api_router.PROVIDERS
 
 HOME = os.path.expanduser("~")
 CONFIG = os.path.join(HOME, ".config", "assistente", "config.json")
@@ -119,37 +49,40 @@ SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "assistente-dev
 TITULO_SESSAO = "Sessão atual (não salva)"
 TITULO_NOVO = "Novo chat"
 MAX_SAIDA = 8000
+MAX_SAIDA_INTERFACE = 1800
 MAX_ANEXO_TEXTO = 80_000
 MAX_ANEXO_IMAGEM = 6_000_000
 
 PROMPT_BASE = (
-    "Você é um assistente rápido que fica a um atalho de teclado de distância, "
-    "num computador Linux. Responda em português, de forma curta e direta. "
-    "Quando mostrar comandos ou código, SEMPRE use blocos de código markdown com três "
-    "crases e o nome da linguagem (```bash, ```python...), para o usuário poder copiar."
+    "Você é um parceiro direto no Linux. Responda em português, com clareza e no "
+    "tamanho necessário; comece pela resposta, não narre passos óbvios nem repita "
+    "resultados. Só detalhe quando isso ajudar ou o usuário pedir. Use blocos de "
+    "código identificados quando fornecer código ou comandos."
 )
 PERSONALIDADE_PADRAO = (
     "Amigável, direto e sem enrolação. Explica o essencial e só se aprofunda "
     "quando o usuário pedir."
 )
 INSTRUCAO_AGENTE = (
-    "Você é um agente no computador do usuário (Linux) e PODE agir no sistema. "
-    "Para pedir uma ação, emita UM bloco de código na linguagem 'agente' com um "
-    "objeto JSON, e nada depois dele. O aplicativo executa (comandos seguros rodam "
-    "direto; os demais pedem aprovação) e devolve o resultado na próxima mensagem.\n"
+    "Você pode usar ferramentas locais no Linux. Quando uma ferramenta for necessária, "
+    "responda somente com UM bloco 'agente' contendo um objeto JSON; aguarde o resultado "
+    "antes de concluir. Consultas e leituras seguras rodam sem aprovação; edição, "
+    "comandos não seguros, sudo e ações críticas exigem aprovação. Nunca invente saídas.\n"
     "```agente\n"
-    '{"acao": "executar", "comando": "ls -la ~/Downloads", "motivo": "listar"}\n'
+    '{"acao":"buscar_nome","termo":"relatorio","diretorio":"~/Documentos"}\n'
     "```\n"
     "Ações:\n"
     '  {"acao":"executar","comando":"...","sudo":false}\n'
-    '  {"acao":"ler","caminho":"..."}\n'
+    '  {"acao":"buscar_nome","termo":"...","diretorio":"~"}\n'
+    '  {"acao":"buscar_conteudo","termo":"...","diretorio":"~"}\n'
+    '  {"acao":"ler","caminho":"...","inicio":1,"linhas":120}\n'
     '  {"acao":"listar","caminho":"..."}\n'
     '  {"acao":"editar","caminho":"...","conteudo":"...","modo":"criar|substituir|append"}\n'
-    '  {"acao":"abrir","alvo":"firefox"}  ou  {"acao":"abrir","caminho":"/x.pdf"}\n'
-    '  {"acao":"ver_tela"}   # tira um screenshot e envia a imagem pra você olhar\n'
-    "Regras: UM bloco 'agente' por resposta, sempre no final. Espere o resultado. "
-    "Leitura e comandos de consulta são livres; alterações e sudo pedem aprovação. "
-    "Nunca invente saída. Use ver_tela quando precisar saber o que está na tela."
+    '  {"acao":"informacao_sistema","categoria":"bateria|disco|processos|rede|resumo"}\n'
+    '  {"acao":"abrir","alvo":"firefox"} ou {"acao":"abrir","caminho":"/x.pdf"}\n'
+    '  {"acao":"bloquear"} | {"acao":"suspender"} | {"acao":"ver_tela"}\n'
+    "Use diretorio para limitar buscas; prefira trechos de arquivo relevantes. "
+    "Resuma saídas longas e mencione somente o que responde ao pedido."
 )
 
 CATEGORIAS = {
@@ -169,70 +102,27 @@ RE_CERCA = re.compile(r"^(`{3,})[ \t]*([^\n`]*)\n(.*?)(?:^\1`*[ \t]*$|\Z)", re.S
 RE_INLINE = re.compile(r"(\*\*[^*\n]+\*\*|`[^`\n]+`|(?<!\*)\*[^*\s][^*\n]*\*(?!\*))")
 RE_AGENTE = re.compile(r"^(`{3,})[ \t]*agente[ \t]*\n(.*?)\n\1`*[ \t]*$", re.S | re.M)
 
-COMANDOS_LIVRES = {
-    "ls", "cat", "head", "tail", "wc", "file", "stat", "find", "grep", "rg", "tree",
-    "pwd", "echo", "printf", "env", "printenv", "which", "whereis", "type",
-    "ps", "top", "htop", "btop", "pstree", "pidof", "pgrep",
-    "df", "du", "free", "uptime", "uname", "hostname", "whoami", "id", "groups",
-    "lsblk", "lscpu", "lsusb", "lspci", "lsof", "date", "cal",
-    "ss", "netstat", "ip", "ifconfig", "ping", "traceroute", "dig", "nslookup", "host",
-    "journalctl", "dmesg",
-    "xdg-open", "gtk-launch", "gio", "notify-send",
-    "pkill", "killall",
-    "less", "more", "man", "info", "whatis", "apropos",
-    "neofetch", "fastfetch",
-    "git", "systemctl", "pip", "pip3", "npm", "yarn", "snap", "apt", "apt-get",
-    "docker", "podman",
-}
-SUBCMD_LIVRES = {
-    "git": {"status", "log", "diff", "show", "branch", "remote", "tag", "describe",
-            "rev-parse", "ls-files", "blame", "shortlog"},
-    "systemctl": {"status", "list-units", "list-unit-files", "show", "is-active",
-                  "is-enabled", "cat"},
-    "pip": {"list", "show", "freeze", "check"},
-    "pip3": {"list", "show", "freeze", "check"},
-    "npm": {"list", "ls", "view", "show", "outdated"},
-    "yarn": {"list", "info", "why"},
-    "snap": {"list", "info"},
-    "apt": {"list", "search", "show", "policy"},
-    "apt-get": set(),
-    "docker": {"ps", "images", "logs", "inspect", "version", "info"},
-    "podman": {"ps", "images", "logs", "inspect", "version", "info"},
-}
-PADROES_ESCRITA = [
-    r">", r"\brm\b", r"\bmv\b", r"\bcp\b", r"\bmkdir\b", r"\brmdir\b", r"\btouch\b",
-    r"\bln\b", r"\btruncate\b", r"\btee\b", r"\bdd\b", r"\bshred\b",
-    r"\bchmod\b", r"\bchown\b", r"\bchgrp\b",
-    r"\bsed\s+-i\b", r"\bperl\s+-i\b",
-    r"\bapt(-get)?\s+(install|remove|purge|update|upgrade|autoremove)\b",
-    r"\bdnf\s+(install|remove|update|upgrade)\b",
-    r"\bpacman\s+-(S|R|U)\b",
-    r"\bsnap\s+(install|remove|refresh)\b",
-    r"\bpip3?\s+install\b", r"\bnpm\s+(install|uninstall|update)\b",
-    r"\byarn\s+(add|remove)\b", r"\bsudo\b",
-    r"\bsystemctl\s+(start|stop|restart|reload|enable|disable|mask|unmask)\b",
-]
-PADROES_PERIGOSOS = [
-    r"\brm\s+-rf\s+/", r"\brm\s+-rf\s+~", r"\brm\s+-rf\s+/\*",
-    r"\bmkfs(\.\w+)?\b", r"\bdd\s+if=.*of=/dev/", r">\s*/dev/sd",
-    r":\(\)\s*\{.*\};\s*:", r"\bchmod\s+-R\s+777\s+/", r"\bchown\s+-R\s+\S+\s+/",
-    r"\bwipefs\b", r"\bshred\s+/dev/",
-]
-RE_PERIGOSO = re.compile("|".join(PADROES_PERIGOSOS))
-ACOES_VALIDAS = {"executar", "ler", "listar", "editar", "abrir", "ver_tela"}
-
 AJUDA = (
     "Comandos: /lembrar · /memoria · /esquecer <n> · /personalidade · /provedor [id] · "
-    "/modelo [id] · /agente · /fixo · /ver · /tempo_real [s] · /falar · /escutar · "
+    "/modelo [id] · /perfil [auto|rapido|pesado] · /agente · /fixo · /ver · "
+    "/tempo_real [s] · /falar · /escutar · "
     "/salvar [nome] · /limpar · /ajuda\n"
     "Atalhos: Enter envia · Shift+Enter nova linha · Ctrl+N novo chat · Ctrl+B barra · "
     "Ctrl+L limpa · Ctrl+M microfone · Ctrl+Shift+S ler resposta · Esc esconde\n"
     "Anexos: anexar arquivos · capturar tela · ver tela · falar · voz."
 )
 
-FUNDO = "#1e1e2e"; FUNDO_CAIXA = "#2a2a3d"; FUNDO_CODIGO = "#11111b"
-CABECALHO_CODIGO = "#181825"; BORDA = "#45475a"; TEXTO = "#cdd6f4"; CINZA = "#7f849c"
-DESTAQUE = "#89b4fa"; VERDE = "#a6e3a1"; VERMELHO = "#f38ba8"; LARANJA = "#fab387"
+FUNDO = ui_theme.BG
+FUNDO_CAIXA = ui_theme.SURFACE
+FUNDO_CODIGO = ui_theme.CODE_BG
+CABECALHO_CODIGO = ui_theme.CODE_HEADER
+BORDA = ui_theme.BORDER
+TEXTO = ui_theme.TEXT
+CINZA = ui_theme.MUTED
+DESTAQUE = ui_theme.ACCENT
+VERDE = ui_theme.SUCCESS
+VERMELHO = ui_theme.ERROR
+LARANJA = ui_theme.WARNING
 
 
 def _ler_json(caminho, padrao):
@@ -269,25 +159,16 @@ def detectar_provider(chave):
 
 
 def carregar_config():
-    cfg = {"provider": "nvidia", "chaves": {}, "modelos": {}, "extra": {},
-           "lateral": True, "aprender": False, "categorias": list(CATEGORIAS),
-           "agente_ativo": True, "agente_max_passos": 5,
-           "fixo": True, "tempo_real_segundos": 0, "auto_falar": False,
-           "stt_idioma": "pt-BR"}
     d = _ler_json(CONFIG, {})
+    cfg = api_router.normalizar_config(d)
+    cfg.update({
+        "extra": {},
+        "lateral": True, "aprender": False, "categorias": list(CATEGORIAS),
+        "agente_ativo": True, "agente_max_passos": 5,
+        "fixo": True, "tempo_real_segundos": 0, "auto_falar": False,
+        "stt_idioma": "pt-BR",
+    })
     if isinstance(d, dict):
-        if isinstance(d.get("chave"), str) and not d.get("chaves"):
-            cfg["chaves"]["nvidia"] = d["chave"]
-            if isinstance(d.get("modelo"), str):
-                cfg["modelos"]["nvidia"] = d["modelo"]
-        if isinstance(d.get("chaves"), dict):
-            cfg["chaves"] = {k: v for k, v in d["chaves"].items()
-                             if k in PROVIDERS and isinstance(v, str)}
-        if isinstance(d.get("modelos"), dict):
-            cfg["modelos"] = {k: v for k, v in d["modelos"].items()
-                              if k in PROVIDERS and isinstance(v, str)}
-        if d.get("provider") in PROVIDERS:
-            cfg["provider"] = d["provider"]
         if isinstance(d.get("extra"), dict): cfg["extra"] = d["extra"]
         cfg["lateral"] = bool(d.get("lateral", True))
         cfg["aprender"] = bool(d.get("aprender", False))
@@ -302,11 +183,6 @@ def carregar_config():
         except (TypeError, ValueError): cfg["tempo_real_segundos"] = 0
         try: cfg["agente_max_passos"] = max(1, min(20, int(d.get("agente_max_passos", 5))))
         except (TypeError, ValueError): cfg["agente_max_passos"] = 5
-    for k, info in PROVIDERS.items():
-        if not cfg["chaves"].get(k):
-            env = os.environ.get(info["chave_env"])
-            if env:
-                cfg["chaves"][k] = env
     return cfg
 
 
@@ -400,24 +276,6 @@ def limitar_historico(mensagens, max_msgs=20, max_chars=24000):
     return recorte
 
 
-def comando_e_seguro(cmd):
-    cmd = cmd.strip()
-    if not cmd: return False
-    partes = re.split(r"\s*(?:\|\||&&|\||;)\s*", cmd)
-    for p in partes:
-        p = p.strip()
-        if not p: continue
-        for pat in PADROES_ESCRITA:
-            if re.search(pat, p): return False
-        primeira = p.split()[0]
-        if primeira not in COMANDOS_LIVRES: return False
-        if primeira in SUBCMD_LIVRES:
-            pedacos = p.split()
-            if len(pedacos) < 2 or pedacos[1] not in SUBCMD_LIVRES[primeira]:
-                return False
-    return True
-
-
 def _captura_xfce(caminho):
     pasta = os.path.dirname(caminho) or "/tmp"
     antes = set(os.listdir(pasta))
@@ -504,9 +362,14 @@ def _captura_do_buffer(max_idade=5.0):
 
 
 def _exec_ver_tela(cfg=None):
-    if cfg and not PROVIDERS.get(cfg.get("provider", ""), {}).get("visao", False):
+    if cfg and not api_router.selecionar_candidatos(
+        cfg, cfg.get("perfil", "auto"), [{
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}],
+        }],
+    ):
         return {"ok": False,
-                "erro": f"o provedor ativo ({cfg.get('provider')}) não aceita imagem"}
+                "erro": "nenhum provedor configurado aceita imagens"}
     max_idade = 5.0
     if cfg:
         intervalo = int(cfg.get("tempo_real_segundos", 0))
@@ -522,37 +385,6 @@ def _exec_ver_tela(cfg=None):
             "imagem": {"b64": a["b64"], "mime": a["mime"], "nome": "screenshot.png"}}
 
 
-def validar_acao(d):
-    if not isinstance(d, dict): return False, "JSON não é objeto"
-    acao = d.get("acao")
-    if acao not in ACOES_VALIDAS: return False, f"ação inválida: {acao!r}"
-    if acao == "executar":
-        if not isinstance(d.get("comando"), str) or not d["comando"].strip():
-            return False, "'comando' vazio"
-    elif acao in ("ler", "listar"):
-        if not isinstance(d.get("caminho"), str) or not d["caminho"].strip():
-            return False, "'caminho' vazio"
-    elif acao == "editar":
-        for c in ("caminho", "conteudo"):
-            if not isinstance(d.get(c), str): return False, f"campo {c!r} faltando"
-        if d.get("modo", "substituir") not in ("criar", "substituir", "append"):
-            return False, f"modo inválido: {d.get('modo')!r}"
-    elif acao == "abrir":
-        if not (d.get("alvo") or d.get("caminho")): return False, "sem 'alvo'/'caminho'"
-    return True, None
-
-
-def resumo_acao(d):
-    a = d.get("acao")
-    if a == "executar": return f"executar: {d.get('comando','')}"
-    if a == "ler":      return f"ler: {d.get('caminho','')}"
-    if a == "listar":   return f"listar: {d.get('caminho','')}"
-    if a == "editar":   return f"editar: {d.get('caminho','')} ({d.get('modo','substituir')})"
-    if a == "abrir":    return f"abrir: {d.get('alvo') or d.get('caminho')}"
-    if a == "ver_tela": return "ver tela (screenshot)"
-    return str(d)
-
-
 def diff_texto(antigo, novo, nome="arquivo"):
     linhas = difflib.unified_diff(antigo.splitlines(keepends=True),
                                   novo.splitlines(keepends=True),
@@ -560,163 +392,14 @@ def diff_texto(antigo, novo, nome="arquivo"):
     return "".join(linhas)[:MAX_SAIDA]
 
 
-def executar_acao(d, senha_sudo=None, cfg=None):
-    a = d.get("acao")
-    try:
-        if a == "executar": return _exec_comando(d["comando"], bool(d.get("sudo")), senha_sudo)
-        if a == "ler":
-            caminho = os.path.expanduser(d["caminho"])
-            with open(caminho, encoding="utf-8", errors="replace") as f:
-                return {"ok": True, "saida": f.read()[:MAX_SAIDA]}
-        if a == "listar":
-            caminho = os.path.expanduser(d["caminho"])
-            linhas = []
-            for n in sorted(os.listdir(caminho)):
-                p = os.path.join(caminho, n)
-                try:
-                    st = os.stat(p)
-                    tipo = "d" if os.path.isdir(p) else ("l" if os.path.islink(p) else "-")
-                    linhas.append(f"{tipo} {st.st_size:>10}  {n}")
-                except OSError:
-                    linhas.append(f"? {'':>10}  {n}")
-            return {"ok": True, "saida": "\n".join(linhas)[:MAX_SAIDA] or "(vazio)"}
-        if a == "editar": return _exec_editar(d)
-        if a == "abrir": return _exec_abrir(d)
-        if a == "ver_tela": return _exec_ver_tela(cfg)
-    except Exception as e:
-        return {"ok": False, "erro": f"{type(e).__name__}: {e}"}
-    return {"ok": False, "erro": f"ação desconhecida: {a!r}"}
-
-
-def _exec_comando(comando, usar_sudo, senha_sudo):
-    if usar_sudo or comando.strip().startswith("sudo "):
-        if not senha_sudo:
-            return {"ok": False, "erro": "sudo pediu senha, mas nenhuma foi informada"}
-        proc = subprocess.run(["sudo", "-S", "-p", "", "bash", "-lc", comando],
-                              input=senha_sudo + "\n", text=True,
-                              capture_output=True, timeout=180)
-    else:
-        proc = subprocess.run(["bash", "-lc", comando], text=True,
-                              capture_output=True, timeout=180)
-    return {"ok": proc.returncode == 0,
-            "saida": (proc.stdout or "")[:MAX_SAIDA],
-            "erro": (proc.stderr or "")[:MAX_SAIDA],
-            "codigo": proc.returncode}
-
-
-def _exec_editar(d):
-    caminho = os.path.expanduser(d["caminho"])
-    modo = d.get("modo", "substituir"); conteudo = d["conteudo"]
-    antigo = ""
-    if os.path.exists(caminho):
-        with open(caminho, encoding="utf-8", errors="replace") as f:
-            antigo = f.read()
-    if modo == "criar":
-        if os.path.exists(caminho): return {"ok": False, "erro": f"já existe: {caminho}"}
-        novo = conteudo
-    elif modo == "append": novo = antigo + conteudo
-    else: novo = conteudo
-    os.makedirs(os.path.dirname(caminho) or ".", exist_ok=True)
-    tmp = caminho + ".tmp-agente"
-    with open(tmp, "w", encoding="utf-8") as f: f.write(novo)
-    os.chmod(tmp, 0o644); os.replace(tmp, caminho)
-    return {"ok": True, "saida": f"arquivo gravado: {caminho} ({len(novo)} caracteres)"}
-
-
-def _exec_abrir(d):
-    alvo = d.get("alvo")
-    if alvo:
-        for cmd in (["gtk-launch", alvo], ["xdg-open", alvo]):
-            try:
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return {"ok": True, "saida": f"abrindo {alvo}"}
-            except FileNotFoundError: continue
-        return {"ok": False, "erro": f"não consegui abrir {alvo!r}"}
-    caminho = os.path.expanduser(d["caminho"])
-    try:
-        subprocess.Popen(["xdg-open", caminho], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
-        return {"ok": True, "saida": f"abrindo {caminho}"}
-    except FileNotFoundError:
-        return {"ok": False, "erro": "xdg-open não encontrado"}
-
-
-def _openai_msg_para_anthropic(msg):
-    role = msg["role"]
-    if role == "tool": role = "user"
-    conteudo = msg["content"]
-    if isinstance(conteudo, str):
-        return {"role": role, "content": conteudo}
-    partes = []
-    for p in conteudo:
-        if p.get("type") == "text":
-            partes.append({"type": "text", "text": p.get("text", "")})
-        elif p.get("type") == "image_url":
-            url = p.get("image_url", {}).get("url", "")
-            if url.startswith("data:"):
-                cabec, b64 = url.split(",", 1)
-                mime = cabec.split(";")[0].replace("data:", "")
-                partes.append({"type": "image",
-                               "source": {"type": "base64", "media_type": mime, "data": b64}})
-    return {"role": role, "content": partes}
-
-
-def _montar_anthropic(mensagens, modelo, extra):
-    sistema = ""; resto = []
-    for m in mensagens:
-        if m["role"] == "system":
-            sistema = (sistema + "\n\n" + m["content"]).strip() if sistema else m["content"]
-        else:
-            resto.append(_openai_msg_para_anthropic(m))
-    corpo = {"model": modelo, "max_tokens": 1024, "messages": resto,
-             "stream": True, "temperature": 0.5}
-    if sistema: corpo["system"] = sistema
-    corpo.update(extra)
-    return corpo
-
-
-class Cliente:
-    def __init__(self): self.conn = None; self.trava = threading.Lock()
-    @staticmethod
-    def _nova(partes):
-        cls = http.client.HTTPSConnection if partes.scheme == "https" else http.client.HTTPConnection
-        return cls(partes.netloc, timeout=60)
-    def fechar(self):
-        if self.conn is not None:
-            try: self.conn.close()
-            except OSError: pass
-        self.conn = None
-    def aquecer(self, url):
-        try:
-            partes = urllib.parse.urlsplit(url)
-            with self.trava:
-                if self.conn is None: self.conn = self._nova(partes)
-                if self.conn.sock is None: self.conn.connect()
-        except (OSError, http.client.HTTPException): self.fechar()
-    def abrir(self, url, cabecalhos, corpo):
-        partes = urllib.parse.urlsplit(url)
-        caminho = partes.path + (("?" + partes.query) if partes.query else "")
-        novo_host = partes.netloc
-        with self.trava:
-            if self.conn is not None and getattr(self.conn, "host", None) != novo_host:
-                self.fechar()
-            for _ in range(2):
-                reuso = self.conn is not None and self.conn.sock is not None
-                if self.conn is None: self.conn = self._nova(partes)
-                try:
-                    self.conn.request("POST", caminho, body=corpo, headers=cabecalhos)
-                    return self.conn.getresponse()
-                except (http.client.HTTPException, OSError):
-                    self.fechar()
-                    if not reuso: raise
-
-
 class App:
     def __init__(self):
         self.cfg = carregar_config()
-        self.memoria = Memoria(); self.chats = Chats(); self.cliente = Cliente()
+        self.memoria = Memoria(); self.chats = Chats()
+        self.roteador_api = api_router.ApiRouter()
         self.fila = queue.Queue()
         self.ocupado = False; self.resposta = ""; self._mostrado = 0
+        self.fonte_resposta = None
         self.blocos = []; self.janelas = []; self.anexos = []
         self.sessao = {"id": None, "titulo": TITULO_SESSAO,
                        "mensagens": self.chats.carregar_sessao()}
@@ -726,11 +409,14 @@ class App:
         self.n_trechos = 0; self.n_raciocinio = 0
         self.janela_cfg = None; self.agente_passos = 0
         self._parar_tempo_real = threading.Event()
+        self._encerrando = threading.Event()
+        self._tts_lock = threading.Lock()
+        self._tts_engine = None
         self._falando = False; self._escutando = False
 
         self.root = tk.Tk()
         self.root.title("Stik Agent")
-        self.root.configure(bg=FUNDO)
+        ui_theme.configure(self.root)
         self.root.attributes("-topmost", self.cfg.get("fixo", True))
         largura, altura = 980, 640
         x = (self.root.winfo_screenwidth() - largura) // 2
@@ -738,7 +424,7 @@ class App:
         self.root.geometry(f"{largura}x{altura}+{x}+{y}")
         self.root.minsize(560, 400)
 
-        if not self.obter_chave() and self.cfg["provider"] != "ollama":
+        if (not self._tem_chave_remota() and self.cfg["provider"] != "ollama"):
             self.root.withdraw()
             self._pedir_chave_inicial()
 
@@ -786,14 +472,37 @@ class App:
 
     def obter_chave(self):
         return self.cfg["chaves"].get(self.cfg["provider"], "")
+    def _tem_chave_remota(self):
+        return any(
+            self.cfg["chaves"].get(provider)
+            for provider in PROVIDERS if provider != "ollama"
+        )
     def obter_modelo(self):
         p = self.cfg["provider"]
-        return self.cfg["modelos"].get(p) or PROVIDERS[p]["modelo_padrao"]
+        perfil = self.cfg.get("perfil", "auto")
+        perfil_modelo = perfil if perfil in {"rapido", "pesado"} else "rapido"
+        return (
+            self.cfg["modelos_perfil"].get(perfil_modelo, {}).get(p)
+            or self.cfg["modelos"].get(p)
+            or PROVIDERS[p]["modelos_perfil"].get(perfil_modelo)
+            or PROVIDERS[p]["modelo_padrao"]
+        )
     def obter_url(self):
         p = self.cfg["provider"]
         base = PROVIDERS[p]["base_url"].rstrip("/")
         return base + ("/messages" if PROVIDERS[p]["formato"] == "anthropic"
                        else "/chat/completions")
+
+    def _config_api_snapshot(self):
+        cfg = api_router.normalizar_config(self.cfg)
+        cfg["chaves"] = dict(cfg["chaves"])
+        cfg["modelos"] = dict(cfg["modelos"])
+        cfg["modelos_perfil"] = {
+            perfil: dict(modelos)
+            for perfil, modelos in cfg["modelos_perfil"].items()
+        }
+        cfg["roteador"] = copy.deepcopy(cfg["roteador"])
+        return cfg
 
     def _botao(self, pai, texto, comando, destaque=False):
         return tk.Button(pai, text=texto, command=comando, relief="flat", bd=0,
@@ -805,17 +514,22 @@ class App:
     def montar_interface(self):
         self.f_ui = ("DejaVu Sans", 11)
         self.f_mono = tkfont.Font(family="DejaVu Sans Mono", size=10)
-        topo = tk.Frame(self.root, bg=FUNDO); topo.pack(fill="x", padx=12, pady=(10, 6))
+        topo = tk.Frame(self.root, bg=FUNDO); topo.pack(fill="x", padx=16, pady=(12, 8))
         self._botao(topo, "☰  Chats", self.alternar_lateral).pack(side="left")
         self.lbl_titulo = tk.Label(topo, text="", bg=FUNDO, fg=TEXTO, anchor="w",
                                    font=("DejaVu Sans", 11, "bold"))
         self.lbl_titulo.pack(side="left", padx=12, fill="x", expand=True)
+        self.lbl_roteador = tk.Label(
+            topo, text="", bg=FUNDO, fg=DESTAQUE, anchor="e",
+            font=("DejaVu Sans", 9),
+        )
+        self.lbl_roteador.pack(side="right", padx=(8, 12))
         self.btn_pers = self._botao(topo, "⚙  Configurações", self.abrir_config)
         self.btn_pers.pack(side="right")
         self.btn_salvar = self._botao(topo, "Salvar como chat", self.salvar_sessao)
 
         self.corpo = tk.Frame(self.root, bg=FUNDO)
-        self.corpo.pack(fill="both", expand=True, padx=12)
+        self.corpo.pack(fill="both", expand=True, padx=16, pady=(0, 6))
 
         self.lateral = tk.Frame(self.corpo, bg=FUNDO_CAIXA, width=230)
         self.lateral.pack_propagate(False)
@@ -869,6 +583,7 @@ class App:
         barra.config(command=self.chat.yview)
         self.chat.bind("<Configure>", lambda e: self.root.after_idle(self._ajustar_blocos))
         self._tags()
+        self._atualizar_status_topo()
 
         self.anexos_frame = tk.Frame(self.principal, bg=FUNDO)
         self.anexos_frame.pack(fill="x")
@@ -925,8 +640,19 @@ class App:
     def mostrar(self):
         self.root.deiconify(); self.root.lift(); self.root.focus_force()
         self.entrada.focus_set()
-        threading.Thread(target=self.cliente.aquecer, args=(self.obter_url(),),
+        threading.Thread(target=self.roteador_api.aquecer, args=(self.obter_url(),),
                          daemon=True).start()
+
+    def _atualizar_status_topo(self, fonte=None):
+        provider = fonte.get("nome") if fonte else PROVIDERS[self.cfg["provider"]]["nome"]
+        modelo = fonte.get("modelo") if fonte else self.obter_modelo()
+        perfil = fonte.get("perfil") if fonte else self.cfg.get("perfil", "auto")
+        status_agente = "agente ativo" if self.cfg.get("agente_ativo") else "chat"
+        fallback = " · fallback" if fonte and fonte.get("fallback") else ""
+        if hasattr(self, "lbl_roteador"):
+            self.lbl_roteador.config(
+                text=f"{provider} · {modelo} · {perfil} · {status_agente}{fallback}"
+            )
     def esconder(self): self.root.withdraw()
     def alternar(self):
         if self.root.state() == "withdrawn": self.mostrar()
@@ -1097,8 +823,6 @@ class App:
     def ver_tela_agora(self):
         if self.ocupado:
             self.nota("Espere a resposta atual terminar."); return
-        if not self.obter_chave() and self.cfg["provider"] != "ollama":
-            self.nota("Sem chave da API."); return
         max_idade = 5.0
         intervalo = int(self.cfg.get("tempo_real_segundos", 0))
         if intervalo > 0:
@@ -1172,13 +896,21 @@ class App:
             self.nota("Nada para ler ainda."); return
         self._falar_async(self._limpar_md_para_fala(texto))
     def _falar_async(self, texto):
-        if self._falando: return
+        if self._falando or self._encerrando.is_set(): return
         self._falando = True
         self.btn_fal.config(text="...", bg=VERDE, fg=FUNDO)
         threading.Thread(target=self._falar_thread, args=(texto,), daemon=True).start()
     def _falar_thread(self, texto):
+        engine = None
         try:
+            if self._encerrando.is_set():
+                return
             engine = pyttsx3.init()
+            with self._tts_lock:
+                if self._encerrando.is_set():
+                    engine.stop()
+                    return
+                self._tts_engine = engine
             engine.setProperty("rate", 170)
             for v in engine.getProperty("voices"):
                 if "pt" in (v.id + " " + v.name).lower() or \
@@ -1187,15 +919,41 @@ class App:
             engine.say(texto)
             engine.runAndWait()
         except Exception as e:
-            self.fila.put(("voz_erro", f"Falha ao falar: {e}"))
+            if not self._encerrando.is_set():
+                self.fila.put(("voz_erro", f"Falha ao falar: {e}"))
         finally:
-            self.fila.put(("fim_fala", None))
+            if engine is not None:
+                try:
+                    engine.stop()
+                except ReferenceError:
+                    pass
+                except Exception as e:
+                    log_agente(f"Falha ao encerrar síntese de voz: {e}")
+                finally:
+                    with self._tts_lock:
+                        if self._tts_engine is engine:
+                            self._tts_engine = None
+            if not self._encerrando.is_set():
+                self.fila.put(("fim_fala", None))
     def _fim_fala(self):
         self._falando = False
-        self.btn_fal.config(text="Ler resposta", bg=BORDA, fg=TEXTO)
+        if not self._encerrando.is_set() and self.btn_fal.winfo_exists():
+            self.btn_fal.config(text="Ler resposta", bg=BORDA, fg=TEXTO)
+
+    def _encerrar_sintese_voz(self):
+        self._encerrando.set()
+        with self._tts_lock:
+            engine = self._tts_engine
+        if engine is not None:
+            try:
+                engine.stop()
+            except ReferenceError:
+                pass
+            except Exception as e:
+                log_agente(f"Falha ao interromper síntese de voz: {e}")
 
     def _card_acao(self, d):
-        valido, erro = validar_acao(d)
+        valido, erro = ferramentas.validar_acao(d)
         quadro = tk.Frame(self.chat, bg=FUNDO_CAIXA, highlightthickness=1,
                           highlightbackground=BORDA)
         tk.Label(quadro, text="Ação proposta pelo assistente", bg=FUNDO_CAIXA,
@@ -1215,17 +973,14 @@ class App:
             self.atual["mensagens"].append({"role": "tool",
                 "content": "[RESULTADO DA FERRAMENTA]\nação inválida: " + erro})
             self.agente_passo_concluido(continuar=True); return
-        if d.get("acao") == "ver_tela":
-            self.escrever("Ver tela...\n", "ferramenta")
+        if not ferramentas.acao_requer_aprovacao(d):
             threading.Thread(target=self._rodar_acao, args=(d, None), daemon=True).start()
             return
-        if d.get("acao") == "executar" and comando_e_seguro(d.get("comando", "")):
-            self.escrever(f"auto: {d.get('comando')}\n", "ferramenta")
-            threading.Thread(target=self._rodar_acao, args=(d, None), daemon=True).start()
-            return
-        descricao = resumo_acao(d)
+        descricao = ferramentas.resumo_acao(d)
         if d.get("motivo"): descricao += f"\nMotivo: {d['motivo']}"
-        if d.get("acao") == "executar" and RE_PERIGOSO.search(d.get("comando", "")):
+        if d.get("acao") == "executar" and ferramentas.comando_perigoso(
+            d.get("comando", "")
+        ):
             descricao += "\nAtenção: comando potencialmente perigoso."
         tk.Label(corpo, text=descricao, bg=FUNDO_CAIXA, fg=TEXTO, wraplength=520,
                  justify="left", anchor="w",
@@ -1260,7 +1015,9 @@ class App:
         self.chat.see("end")
 
     def _iniciar_execucao(self, d):
-        if d.get("acao") == "executar" and RE_PERIGOSO.search(d.get("comando", "")):
+        if d.get("acao") == "executar" and ferramentas.comando_perigoso(
+            d.get("comando", "")
+        ):
             if not messagebox.askyesno("Confirmação dupla",
                 f"Comando PERIGOSO:\n\n{d.get('comando')}\n\nTem certeza?",
                 icon="warning", parent=self.root):
@@ -1271,11 +1028,11 @@ class App:
         senha = None
         usa_sudo = bool(d.get("sudo")) or (
             d.get("acao") == "executar" and isinstance(d.get("comando"), str)
-            and d["comando"].strip().startswith("sudo "))
+            and ferramentas.comando_usa_sudo(d["comando"]))
         if usa_sudo:
             senha = simpledialog.askstring("Senha do sudo",
                 "O assistente precisa da sua senha para:\n\n"
-                + (d.get("motivo") or resumo_acao(d))
+                + (d.get("motivo") or ferramentas.resumo_acao(d))
                 + "\n\nA senha não é guardada.", show="*", parent=self.root)
             if senha is None:
                 self.escrever("[Cancelado: senha não informada]\n\n", "dica")
@@ -1283,30 +1040,55 @@ class App:
                     "content": "[RESULTADO DA FERRAMENTA]\nusuário não informou a senha."})
                 self.agente_passo_concluido(continuar=False); return
             senha = senha.strip()
-        self.escrever(f"Executando: {resumo_acao(d)}...\n\n", "ferramenta")
+        if d.get("acao") in {"bloquear", "suspender"}:
+            if not messagebox.askyesno(
+                "Confirmar ação crítica",
+                f"Confirma {d['acao']} o computador agora?",
+                icon="warning", parent=self.root,
+            ):
+                self.escrever("[Ação crítica cancelada]\n\n", "dica")
+                self.atual["mensagens"].append({
+                    "role": "tool",
+                    "content": "[RESULTADO DA FERRAMENTA]\nação cancelada pelo usuário.",
+                })
+                self.agente_passo_concluido(continuar=False)
+                return
         threading.Thread(target=self._rodar_acao, args=(d, senha), daemon=True).start()
 
     def _rodar_acao(self, d, senha):
         log_agente("AÇÃO " + json.dumps(d, ensure_ascii=False))
-        r = executar_acao(d, senha, self.cfg)
+        if d.get("acao") == "ver_tela":
+            r = _exec_ver_tela(self.cfg)
+        else:
+            r = ferramentas.executar_acao(d, senha, self.cfg)
         log_agente(f"RESULTADO ok={r.get('ok')} erro={(r.get('erro') or '')[:200]!r}")
         self.fila.put(("acao_resultado", r))
 
     def _render_resultado(self, r):
         ok = bool(r.get("ok")); saida = r.get("saida") or ""; erro = r.get("erro") or ""
         imagem = r.get("imagem")
+
+        def compactar(texto):
+            if len(texto) <= MAX_SAIDA_INTERFACE:
+                return texto
+            total = len(texto)
+            return (
+                texto[:MAX_SAIDA_INTERFACE].rstrip()
+                + f"\n[saída resumida na interface; {total} caracteres no total]"
+            )
+
         blocos = ["[RESULTADO DA FERRAMENTA]", "ok: sim" if ok else "ok: não"]
         if saida: blocos.append("saída:\n" + saida)
         if erro: blocos.append("erro:\n" + erro)
         if imagem: blocos.append("[imagem anexada: " + imagem.get("nome", "imagem") + "]")
         if ok:
-            self.escrever("Concluído\n", "ferramenta")
-            if saida: self.escrever(saida + "\n", "ia")
+            saida_visivel = compactar(saida)
+            if saida_visivel: self.escrever(saida_visivel + "\n", "ia")
             if imagem: self.escrever("Imagem enviada ao modelo\n", "ia")
         else:
-            self.escrever("Falhou\n", "erro")
-            if erro: self.escrever(erro + "\n", "erro")
-            if saida: self.escrever(saida + "\n", "ia")
+            if erro: self.escrever(compactar(erro) + "\n", "erro")
+            saida_visivel = compactar(saida)
+            if saida_visivel: self.escrever(saida_visivel + "\n", "ia")
         self.escrever("\n", "ia")
         entrada = {"role": "tool", "content": "\n".join(blocos)}
         if imagem: entrada["imagem"] = imagem
@@ -1325,6 +1107,8 @@ class App:
 
     def continuar_apos_ferramenta(self):
         self.ocupado = True; self.resposta = ""; self._mostrado = 0
+        self.fonte_resposta = None
+        self.fonte_resposta = None
         self.n_trechos = self.n_raciocinio = 0
         self.t_inicio = time.time(); self.t_primeira = 0.0
         with self._editar():
@@ -1335,7 +1119,8 @@ class App:
         mensagens = ([{"role": "system", "content": self.montar_sistema()}]
                      + self.mensagens_api())
         threading.Thread(target=self.pedir,
-                         args=(mensagens, self.obter_modelo(), dict(self.cfg["extra"])),
+                         args=(mensagens, dict(self.cfg["extra"]),
+                               self._config_api_snapshot()),
                          daemon=True).start()
 
     def mensagens_api(self):
@@ -1390,6 +1175,11 @@ class App:
                     self.chat.insert("end", m["content"] + sufixo + "\n\n", "voce")
                 elif m["role"] == "tool":
                     corpo = m["content"].replace("[RESULTADO DA FERRAMENTA]\n", "")
+                    if len(corpo) > MAX_SAIDA_INTERFACE:
+                        corpo = (
+                            corpo[:MAX_SAIDA_INTERFACE].rstrip()
+                            + "\n[saída resumida na interface]"
+                        )
                     self.chat.insert("end", "Ferramenta\n", "rotulo")
                     self.chat.insert("end", corpo + "\n\n", "ferramenta")
                 else:
@@ -1397,8 +1187,7 @@ class App:
                     self._render_md(m["content"]); self._nova_linha()
                     self.chat.insert("end", "\n")
             if not self.atual["mensagens"]:
-                ch = self.obter_chave()
-                if not ch and self.cfg["provider"] != "ollama":
+                if not self._tem_chave_remota() and self.cfg["provider"] != "ollama":
                     self.chat.insert("end",
                         "Falta a chave da API. Abra Personalidade e memória.\n\n", "erro")
                 self.chat.insert("end",
@@ -1510,9 +1299,9 @@ class App:
                 if arg in PROVIDERS:
                     self.cfg["provider"] = arg
                     salvar_config(provider=arg)
-                    self.cliente.fechar()
                     self.nota(f"Provedor: {PROVIDERS[arg]['nome']}. "
                               f"Modelo: {self.obter_modelo()}")
+                    self._atualizar_status_topo()
                 else:
                     self.nota("Provedores: " + ", ".join(PROVIDERS.keys()))
             else:
@@ -1523,13 +1312,32 @@ class App:
         elif cmd == "/modelo":
             if arg:
                 self.cfg["modelos"][self.cfg["provider"]] = arg
-                salvar_config(modelos=self.cfg["modelos"])
+                for perfil in ("rapido", "pesado"):
+                    self.cfg["modelos_perfil"].setdefault(perfil, {})[
+                        self.cfg["provider"]
+                    ] = arg
+                salvar_config(modelos=self.cfg["modelos"],
+                              modelos_perfil=self.cfg["modelos_perfil"])
                 self.nota(f"Modelo ({self.cfg['provider']}): {arg}")
+                self._atualizar_status_topo()
             else:
                 self.nota(f"Provedor: {self.cfg['provider']} · Modelo: {self.obter_modelo()}")
+        elif cmd == "/perfil":
+            if arg:
+                perfil = arg.lower()
+                if perfil not in api_router.PERFIS:
+                    self.nota("Uso: /perfil auto|rapido|pesado")
+                else:
+                    self.cfg["perfil"] = perfil
+                    salvar_config(perfil=perfil)
+                    self._atualizar_status_topo()
+                    self.nota(f"Perfil de velocidade: {perfil}")
+            else:
+                self.nota(f"Perfil de velocidade: {self.cfg.get('perfil', 'auto')}")
         elif cmd == "/agente":
             self.cfg["agente_ativo"] = not self.cfg["agente_ativo"]
             salvar_config(agente_ativo=self.cfg["agente_ativo"])
+            self._atualizar_status_topo()
             self.nota("Modo agente " + ("ativado" if self.cfg["agente_ativo"] else "desativado"))
         elif cmd == "/fixo":
             self.cfg["fixo"] = not self.cfg.get("fixo", True)
@@ -1643,24 +1451,64 @@ class App:
                             font=("DejaVu Sans", 9), anchor="w")
         aviso_ch.pack(fill="x", padx=16)
 
-        linha_m = tk.Frame(frame, bg=FUNDO); linha_m.pack(fill="x", padx=16, pady=(2, 2))
-        tk.Label(linha_m, text="Modelo:", bg=FUNDO, fg=TEXTO,
-                 font=("DejaVu Sans", 10)).pack(side="left")
-        var_modelo = tk.StringVar()
-        ent_modelo = tk.Entry(linha_m, textvariable=var_modelo, width=42,
-                              bg=FUNDO_CAIXA, fg=TEXTO, bd=0, insertbackground=TEXTO,
-                              highlightthickness=1, highlightbackground=BORDA,
-                              highlightcolor=DESTAQUE, font=("DejaVu Sans", 10))
-        ent_modelo.pack(side="left", padx=6, ipady=3)
-        aviso_md = tk.Label(frame, text="", bg=FUNDO, fg=VERDE,
-                            font=("DejaVu Sans", 9), anchor="w")
-        aviso_md.pack(fill="x", padx=16)
-
         linha_b = tk.Frame(frame, bg=FUNDO); linha_b.pack(fill="x", padx=16, pady=(4, 8))
-        btn_salvar_ch = self._botao(linha_b, "Salvar chave e modelo", None, destaque=True)
+        btn_salvar_ch = self._botao(linha_b, "Salvar chave e modelos", None, destaque=True)
         btn_salvar_ch.pack(side="left")
         btn_link = self._botao(linha_b, "Como obter a chave", None)
         btn_link.pack(side="left", padx=6)
+
+        titulo("Perfil de velocidade e fallback")
+        explica("No perfil automático, pedidos diretos usam modelos rápidos; visão, "
+                "código e análises longas usam modelos mais capazes.")
+        linha_perfil = tk.Frame(frame, bg=FUNDO)
+        linha_perfil.pack(fill="x", padx=16, pady=(6, 2))
+        tk.Label(linha_perfil, text="Perfil:", bg=FUNDO, fg=TEXTO,
+                 font=("DejaVu Sans", 10)).pack(side="left")
+        var_perfil = tk.StringVar(value=self.cfg.get("perfil", "auto"))
+        menu_perfil = tk.OptionMenu(linha_perfil, var_perfil, "auto", "rapido", "pesado")
+        menu_perfil.config(bg=FUNDO_CAIXA, fg=TEXTO, activebackground=BORDA,
+                           highlightthickness=0, bd=0)
+        menu_perfil["menu"].config(bg=FUNDO_CAIXA, fg=TEXTO)
+        menu_perfil.pack(side="left", padx=6)
+        vars_modelo_perfil = {}
+        for perfil, rotulo in (("rapido", "Modelo rápido:"), ("pesado", "Modelo pesado:")):
+            linha = tk.Frame(frame, bg=FUNDO)
+            linha.pack(fill="x", padx=16, pady=(3, 2))
+            tk.Label(linha, text=rotulo, bg=FUNDO, fg=TEXTO,
+                     font=("DejaVu Sans", 10), width=17, anchor="w").pack(side="left")
+            variavel = tk.StringVar()
+            vars_modelo_perfil[perfil] = variavel
+            tk.Entry(
+                linha, textvariable=variavel, bg=FUNDO_CAIXA, fg=TEXTO,
+                bd=0, insertbackground=TEXTO, highlightthickness=1,
+                highlightbackground=BORDA, highlightcolor=DESTAQUE,
+                font=("DejaVu Sans", 10),
+            ).pack(side="left", fill="x", expand=True, ipady=3)
+
+        linha_fallback = tk.Frame(frame, bg=FUNDO)
+        linha_fallback.pack(fill="x", padx=16, pady=(6, 2))
+        var_fallback = tk.BooleanVar(value=self.cfg["roteador"]["ativo"])
+        tk.Checkbutton(
+            linha_fallback, text="Tentar outros provedores automaticamente",
+            variable=var_fallback, bg=FUNDO, fg=TEXTO, selectcolor=FUNDO_CAIXA,
+            activebackground=FUNDO, activeforeground=TEXTO,
+            highlightthickness=0, bd=0,
+        ).pack(side="left")
+        tk.Label(frame, text="Prioridade após o provedor principal (separe por vírgula):",
+                 bg=FUNDO, fg=CINZA, font=("DejaVu Sans", 9), anchor="w"
+                 ).pack(fill="x", padx=16, pady=(4, 1))
+        var_prioridade = tk.StringVar(value=", ".join(
+            self.cfg["roteador"]["prioridade"] or [
+                nome for nome in api_router.ORDEM_PADRAO
+                if nome != self.cfg["provider"]
+            ]
+        ))
+        tk.Entry(
+            frame, textvariable=var_prioridade, bg=FUNDO_CAIXA, fg=TEXTO,
+            bd=0, insertbackground=TEXTO, highlightthickness=1,
+            highlightbackground=BORDA, highlightcolor=DESTAQUE,
+            font=("DejaVu Sans", 10),
+        ).pack(fill="x", padx=16, pady=(0, 8), ipady=3)
 
         def atualizar_secao_prov(*_):
             p = var_prov.get()
@@ -1672,23 +1520,53 @@ class App:
                      f"Visão: {'sim' if info['visao'] else 'não'}\n"
                      f"Como obter: {info['como_obter']}")
             var_chave.set(self.cfg["chaves"].get(p, ""))
-            var_modelo.set(self.cfg["modelos"].get(p) or info["modelo_padrao"])
-            aviso_ch.config(text=""); aviso_md.config(text="")
+            for perfil in ("rapido", "pesado"):
+                modelos = self.cfg["modelos_perfil"].get(perfil, {})
+                vars_modelo_perfil[perfil].set(
+                    modelos.get(p)
+                    or (self.cfg["modelos"].get(p) if perfil == "rapido" else "")
+                    or info["modelos_perfil"][perfil]
+                )
+            aviso_ch.config(text="")
         var_prov.trace_add("write", atualizar_secao_prov)
         atualizar_secao_prov()
 
         def salvar_ch():
             p = var_prov.get()
+            prioridade = []
+            for nome in var_prioridade.get().split(","):
+                nome = nome.strip().lower()
+                if not nome:
+                    continue
+                if nome not in PROVIDERS:
+                    messagebox.showerror(
+                        "Prioridade inválida", f"Provedor desconhecido: {nome}",
+                        parent=w,
+                    )
+                    return
+                if nome != p and nome not in prioridade:
+                    prioridade.append(nome)
             self.cfg["provider"] = p
             self.cfg["chaves"][p] = var_chave.get().strip()
-            m = var_modelo.get().strip() or PROVIDERS[p]["modelo_padrao"]
-            self.cfg["modelos"][p] = m
+            self.cfg["perfil"] = var_perfil.get()
+            for perfil in ("rapido", "pesado"):
+                modelo = vars_modelo_perfil[perfil].get().strip()
+                self.cfg["modelos_perfil"][perfil][p] = (
+                    modelo or PROVIDERS[p]["modelos_perfil"][perfil]
+                )
+            self.cfg["modelos"][p] = self.cfg["modelos_perfil"]["rapido"][p]
+            self.cfg["roteador"] = {
+                "ativo": var_fallback.get(),
+                "prioridade": prioridade,
+            }
             salvar_config(provider=p, chaves=self.cfg["chaves"],
-                          modelos=self.cfg["modelos"])
-            self.cliente.fechar()
+                          modelos=self.cfg["modelos"],
+                          modelos_perfil=self.cfg["modelos_perfil"],
+                          perfil=self.cfg["perfil"], roteador=self.cfg["roteador"])
             aviso_ch.config(text="Chave salva")
-            aviso_md.config(text="Modelo salvo")
-            threading.Thread(target=self.cliente.aquecer, args=(self.obter_url(),),
+            aviso_ch.config(text="Chave e modelos salvos")
+            self._atualizar_status_topo()
+            threading.Thread(target=self.roteador_api.aquecer, args=(self.obter_url(),),
                              daemon=True).start()
         def abrir_link():
             webbrowser.open(PROVIDERS[var_prov.get()]["como_obter"])
@@ -1856,9 +1734,6 @@ class App:
         self.entrada.delete("1.0", "end")
         if texto.startswith("/"):
             self.comando(texto); return "break"
-        if not self.obter_chave() and self.cfg["provider"] != "ollama":
-            self.escrever("Falta a chave da API. Abra Personalidade e memória.\n\n", "erro")
-            return "break"
         if not self.atual["mensagens"]:
             self._limpar_chat()
             if self.atual["id"] and self.atual["titulo"] == TITULO_NOVO:
@@ -1884,78 +1759,32 @@ class App:
         self.t_inicio = time.time(); self.t_primeira = 0.0
         mensagens = ([{"role": "system", "content": self.montar_sistema()}]
                      + self.mensagens_api())
-        threading.Thread(target=self.pedir,
-                         args=(mensagens, self.obter_modelo(), dict(self.cfg["extra"])),
-                         daemon=True).start()
+        threading.Thread(
+            target=self.pedir,
+            args=(mensagens, dict(self.cfg["extra"]), self._config_api_snapshot()),
+            daemon=True,
+        ).start()
         return "break"
 
-    def pedir(self, mensagens, modelo, extra):
-        prov = PROVIDERS[self.cfg["provider"]]
-        chave = self.obter_chave()
-        formato = prov["formato"]
-        base = prov["base_url"].rstrip("/")
-        if formato == "anthropic":
-            url = base + "/messages"
-            corpo = _montar_anthropic(mensagens, modelo, extra)
-            cabecalhos = {"x-api-key": chave,
-                          "anthropic-version": "2023-06-01",
-                          "Content-Type": "application/json",
-                          "Accept": "text/event-stream"}
-        else:
-            url = base + "/chat/completions"
-            corpo = {"model": modelo, "messages": mensagens, "stream": True,
-                     "max_tokens": 1024, "temperature": 0.5}
-            corpo.update(extra)
-            cabecalhos = {"Authorization": f"Bearer {chave}",
-                          "Content-Type": "application/json",
-                          "Accept": "text/event-stream"}
+    def pedir(self, mensagens, extra, config=None):
+        config = config or self._config_api_snapshot()
         try:
-            r = self.cliente.abrir(url, cabecalhos, json.dumps(corpo).encode("utf-8"))
-            if r.status != 200:
-                detalhe = r.read().decode("utf-8", errors="ignore")[:400]
-                self.fila.put(("erro", f"Erro HTTP {r.status} ({prov['nome']}): {detalhe}"))
-                return
-            if formato == "anthropic":
-                self._stream_anthropic(r)
-            else:
-                self._stream_openai(r)
-            r.read()
+            for tipo, valor in self.roteador_api.stream(
+                mensagens, config, config.get("perfil", "auto"), extra,
+            ):
+                if tipo == "chunk":
+                    self.fila.put(("trecho", valor))
+                elif tipo == "provider":
+                    self.fila.put(("fonte", valor))
+                elif tipo == "fallback":
+                    self.fila.put(("fallback", valor))
+                elif tipo == "done":
+                    self.fila.put(("rota", valor))
             self.fila.put(("fim", None))
-        except Exception as e:
-            self.cliente.fechar(); self.fila.put(("erro", f"Erro: {e}"))
-
-    def _stream_openai(self, r):
-        for linha in r:
-            linha = linha.decode("utf-8", errors="ignore").strip()
-            if not linha.startswith("data:"): continue
-            dado = linha[5:].strip()
-            if dado == "[DONE]": break
-            try: escolhas = json.loads(dado).get("choices") or []
-            except ValueError: continue
-            if not escolhas: continue
-            delta = escolhas[0].get("delta") or {}
-            if delta.get("content"): self.fila.put(("trecho", delta["content"]))
-            elif delta.get("reasoning_content") or delta.get("reasoning"):
-                self.fila.put(("raciocinio", None))
-
-    def _stream_anthropic(self, r):
-        for linha in r:
-            linha = linha.decode("utf-8", errors="ignore").strip()
-            if not linha.startswith("data:"): continue
-            dado = linha[5:].strip()
-            if not dado: continue
-            try: ev = json.loads(dado)
-            except ValueError: continue
-            t = ev.get("type")
-            if t == "content_block_delta":
-                delta = ev.get("delta") or {}
-                if delta.get("type") == "text_delta":
-                    txt = delta.get("text") or ""
-                    if txt: self.fila.put(("trecho", txt))
-                elif delta.get("type") == "thinking_delta":
-                    self.fila.put(("raciocinio", None))
-            elif t == "message_stop":
-                break
+        except api_router.ErroRoteador as erro:
+            self.fila.put(("erro", str(erro)))
+        except Exception as erro:
+            self.fila.put(("erro", f"Erro de API: {type(erro).__name__}: {erro}"))
 
     def processar_fila(self):
         try:
@@ -1966,6 +1795,13 @@ class App:
                 elif tipo == "voz": self._processar_voz(valor)
                 elif tipo == "voz_erro": self._erro_voz(valor)
                 elif tipo == "fim_fala": self._fim_fala()
+                elif tipo == "fonte":
+                    self.fonte_resposta = valor
+                    self._atualizar_status_topo(valor)
+                elif tipo == "fallback":
+                    self.lbl_stats.config(text=valor)
+                elif tipo == "rota":
+                    self.fonte_resposta = valor
                 elif tipo == "raciocinio": self.n_raciocinio += 1
                 elif tipo == "trecho":
                     if not self.n_trechos: self.t_primeira = time.time() - self.t_inicio
@@ -2015,6 +1851,15 @@ class App:
         stats = (f"{PROVIDERS[self.cfg['provider']]['nome'].split()[0]} · "
                  f"1ª palavra {self.t_primeira:.1f}s · total {total:.1f}s · "
                  f"{self.n_trechos} tokens")
+        if self.fonte_resposta:
+            nome = self.fonte_resposta["nome"]
+            modelo = self.fonte_resposta["modelo"]
+            stats = f"{nome} · {modelo} · {self.fonte_resposta['perfil']} · " \
+                    f"1ª palavra {self.t_primeira:.1f}s · total {total:.1f}s · " \
+                    f"{self.n_trechos} tokens"
+            self._atualizar_status_topo(self.fonte_resposta)
+            if self.fonte_resposta.get("fallback"):
+                self.nota(f"Resposta via fallback: {nome} · {modelo}")
         if self.n_raciocinio: stats += f" · raciocínio {self.n_raciocinio}"
         self.lbl_stats.config(text=stats)
         if bloco_agente is not None and self.cfg["agente_ativo"]:
@@ -2082,8 +1927,10 @@ class App:
         try: self.root.mainloop()
         finally:
             self._parar_tempo_real.set()
+            self._encerrar_sintese_voz()
             try: os.remove(SOCKET)
             except OSError: pass
+            self.roteador_api.fechar()
 
 
 def pedir_alternar():

@@ -6,10 +6,9 @@ nas configurações do seu desktop que executa `python3 assistente.py`. Se o
 assistente já estiver aberto, esse comando só manda um aviso pra ele mostrar ou
 esconder a janela. Isso funciona tanto em X11 quanto em Wayland.
 
-Chave da API (NVIDIA): fica FORA do código, para nunca ir parar no GitHub. O programa
-procura primeiro a variável NVIDIA_API_KEY e depois o arquivo
-~/.config/assistente/config.json ({"chave": "nvapi-...", "modelo": "..."}).
-Se não achar nenhum, pergunta a chave numa caixinha na primeira vez e salva sozinho.
+As chaves ficam fora do código. O programa aceita as variáveis de ambiente e
+~/.config/assistente/config.json; também mantém compatibilidade com o formato
+antigo {"chave": "nvapi-...", "modelo": "..."}.
 """
 import json
 import os
@@ -18,51 +17,76 @@ import socket
 import threading
 import tkinter as tk
 from tkinter import simpledialog
-import urllib.error
-import urllib.request
+import api_router
+import ui_theme
 
-API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-MODELO_PADRAO = "google/gemma-4-31b-it"
 CONFIG = os.path.join(os.path.expanduser("~"), ".config", "assistente", "config.json")
 SOCKET = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "assistente.sock")
 
 PROMPT_SISTEMA = (
-    "Você é um assistente rápido que fica a um atalho de teclado de distância, "
-    "num computador Linux. Responda em português, de forma curta e direta. "
-    "Quando mostrar comandos ou código, use texto simples e explique em poucas palavras."
+    "Você é um parceiro direto no Linux. Responda em português com clareza e no "
+    "tamanho necessário: comece pela resposta, não narre passos óbvios nem repita "
+    "resultados. Só detalhe quando isso ajudar ou o usuário pedir. Explique comandos "
+    "ou código em poucas palavras."
 )
 
-# Cores (tema escuro)
-FUNDO = "#1e1e2e"
-FUNDO_CAIXA = "#2a2a3d"
-TEXTO = "#cdd6f4"
-CINZA = "#7f849c"
-DESTAQUE = "#89b4fa"
-VERDE = "#a6e3a1"
-VERMELHO = "#f38ba8"
+FUNDO = ui_theme.BG
+FUNDO_CAIXA = ui_theme.SURFACE
+TEXTO = ui_theme.TEXT
+CINZA = ui_theme.MUTED
+DESTAQUE = ui_theme.ACCENT
+VERDE = ui_theme.SUCCESS
+VERMELHO = ui_theme.ERROR
 
 
 def carregar_config():
-    cfg = {"chave": os.environ.get("NVIDIA_API_KEY", ""), "modelo": MODELO_PADRAO}
+    dados = {}
     try:
         with open(CONFIG, encoding="utf-8") as f:
-            dados = json.load(f)
-        cfg["chave"] = dados.get("chave") or cfg["chave"]
-        cfg["modelo"] = dados.get("modelo") or cfg["modelo"]
+            lido = json.load(f)
+            if isinstance(lido, dict):
+                dados = lido
     except (OSError, ValueError):
         pass
+    cfg = api_router.normalizar_config(dados)
+    provider = cfg["provider"]
+    cfg["chave"] = cfg["chaves"].get(provider, "")
+    cfg["modelo"] = (
+        cfg["modelos"].get(provider)
+        or api_router.PROVIDERS[provider]["modelo_padrao"]
+    )
     return cfg
 
 
 def salvar_chave(chave):
-    """Guarda a chave em ~/.config/assistente/config.json (só o dono lê o arquivo)."""
+    """Guarda a chave ativa sem descartar as demais opções do usuário."""
     dados = {}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             dados = json.load(f)
     except (OSError, ValueError):
         pass
+    if not isinstance(dados, dict):
+        dados = {}
+    provider = dados.get("provider", "nvidia")
+    for nome, info in api_router.PROVIDERS.items():
+        if info["prefixo"] and chave.startswith(info["prefixo"]):
+            provider = nome
+            break
+    else:
+        if chave.startswith("sk-"):
+            provider = "openai"
+    chaves = dados.get("chaves")
+    chaves = dict(chaves) if isinstance(chaves, dict) else {}
+    chaves[provider] = chave
+    dados["provider"] = provider
+    dados["chaves"] = chaves
     dados["chave"] = chave
+    modelos = dados.get("modelos")
+    modelos = dict(modelos) if isinstance(modelos, dict) else {}
+    dados["modelo"] = modelos.get(
+        provider, api_router.PROVIDERS[provider]["modelo_padrao"],
+    )
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     with open(CONFIG, "w", encoding="utf-8") as f:
         json.dump(dados, f, indent=2)
@@ -101,14 +125,16 @@ def servidor(fila):
 class App:
     def __init__(self):
         self.cfg = carregar_config()
+        self.roteador_api = api_router.ApiRouter()
         self.historico = []  # sem a mensagem de sistema
         self.fila = queue.Queue()
         self.ocupado = False
         self.resposta = ""
+        self.fonte_resposta = None
 
         self.root = tk.Tk()
         self.root.title("Assistente")
-        self.root.configure(bg=FUNDO)
+        ui_theme.configure(self.root)
         self.root.attributes("-topmost", True)
         largura, altura = 720, 520
         x = (self.root.winfo_screenwidth() - largura) // 2
@@ -116,14 +142,18 @@ class App:
         self.root.geometry(f"{largura}x{altura}+{x}+{y}")
         self.root.minsize(420, 320)
 
-        if not self.cfg["chave"]:  # primeira execução: pergunta a chave uma vez só
+        if not any(self.cfg["chaves"].values()) and self.cfg["provider"] != "ollama":
             self.root.withdraw()
             chave = simpledialog.askstring(
-                "Assistente", "Cole sua chave da NVIDIA (começa com nvapi-):", parent=self.root
+                "Assistente",
+                "Cole a chave de qualquer provedor compatível (NVIDIA nvapi-, "
+                "Gemini AIza, OpenAI sk- ou Anthropic sk-ant-):",
+                parent=self.root,
             )
             if chave and chave.strip():
                 self.cfg["chave"] = chave.strip()
                 salvar_chave(self.cfg["chave"])
+                self.cfg = carregar_config()
 
         self.montar_interface()
 
@@ -162,17 +192,24 @@ class App:
         self.entrada.bind("<Return>", self.enviar)
         self.entrada.bind("<Shift-Return>", lambda e: None)  # quebra de linha normal
 
+        provider = api_router.PROVIDERS[self.cfg["provider"]]
+        modelo = (
+            self.cfg["modelos_perfil"].get("rapido", {}).get(self.cfg["provider"])
+            or self.cfg["modelos"].get(self.cfg["provider"])
+            or provider["modelos_perfil"]["rapido"]
+        )
         self.status = tk.Label(
-            self.root, text="Enter envia · Shift+Enter nova linha · Ctrl+L limpa · Esc esconde",
+            self.root,
+            text=f"{provider['nome']} · {modelo} · {self.cfg['perfil']} · "
+                 "Enter envia · Shift+Enter nova linha · Ctrl+L limpa · Esc esconde",
             bg=FUNDO, fg=CINZA, font=(fonte[0], 9), anchor="w",
         )
         self.status.pack(fill="x", padx=14, pady=(0, 8))
 
-        if not self.cfg["chave"]:
+        if not any(self.cfg["chaves"].values()) and self.cfg["provider"] != "ollama":
             self.escrever(
-                "Falta a chave da API. Gere uma em build.nvidia.com e defina a variável "
-                "NVIDIA_API_KEY (ou crie ~/.config/assistente/config.json com "
-                '{"chave": "nvapi-..."}). Depois abra o assistente de novo.\n\n',
+                "Configure uma chave de API em ~/.config/assistente/config.json ou "
+                "use Ollama local.\n\n",
                 "erro",
             )
 
@@ -213,7 +250,7 @@ class App:
         texto = self.entrada.get("1.0", "end").strip()
         if not texto:
             return "break"
-        if not self.cfg["chave"]:
+        if not self._tem_provedor_configurado():
             self.escrever("Configure a chave da API primeiro (veja a mensagem acima).\n\n", "erro")
             return "break"
 
@@ -225,49 +262,49 @@ class App:
         self.historico.append({"role": "user", "content": texto})
         self.ocupado = True
         self.resposta = ""
+        self.fonte_resposta = None
         self.status.config(text="Pensando...")
         mensagens = [{"role": "system", "content": PROMPT_SISTEMA}] + self.historico[-20:]
-        threading.Thread(target=self.pedir, args=(mensagens,), daemon=True).start()
+        threading.Thread(
+            target=self.pedir,
+            args=(mensagens, self._config_api_snapshot()),
+            daemon=True,
+        ).start()
         return "break"
 
-    def pedir(self, mensagens):
-        """Roda numa thread: chama a API da NVIDIA e manda os pedaços pra fila."""
-        corpo = json.dumps({
-            "model": self.cfg["modelo"],
-            "messages": mensagens,
-            "stream": True,
-            "max_tokens": 1024,
-            "temperature": 0.5,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            API_URL, data=corpo,
-            headers={
-                "Authorization": f"Bearer {self.cfg['chave']}",
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-            },
-        )
+    def _config_api_snapshot(self):
+        cfg = api_router.normalizar_config(self.cfg)
+        cfg["chaves"] = dict(cfg["chaves"])
+        cfg["modelos"] = dict(cfg["modelos"])
+        cfg["modelos_perfil"] = {
+            perfil: dict(modelos)
+            for perfil, modelos in cfg["modelos_perfil"].items()
+        }
+        cfg["roteador"] = dict(cfg["roteador"])
+        return cfg
+
+    def _tem_provedor_configurado(self):
+        return bool(api_router.selecionar_candidatos(
+            self._config_api_snapshot(), self.cfg.get("perfil", "auto"),
+        ))
+
+    def pedir(self, mensagens, config=None):
+        config = config or self._config_api_snapshot()
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                for linha in r:
-                    linha = linha.decode("utf-8", errors="ignore").strip()
-                    if not linha.startswith("data:"):
-                        continue
-                    dado = linha[5:].strip()
-                    if dado == "[DONE]":
-                        break
-                    escolhas = json.loads(dado).get("choices") or []
-                    if not escolhas:
-                        continue
-                    trecho = escolhas[0].get("delta", {}).get("content")
-                    if trecho:
-                        self.fila.put(("trecho", trecho))
+            for tipo, valor in self.roteador_api.stream(
+                mensagens, config, config.get("perfil", "auto"),
+            ):
+                if tipo == "chunk":
+                    self.fila.put(("trecho", valor))
+                elif tipo in {"provider", "done"}:
+                    self.fila.put(("fonte", valor))
+                elif tipo == "fallback":
+                    self.fila.put(("fallback", valor))
             self.fila.put(("fim", None))
-        except urllib.error.HTTPError as e:
-            detalhe = e.read().decode("utf-8", errors="ignore")[:300]
-            self.fila.put(("erro", f"Erro HTTP {e.code}: {detalhe}"))
-        except Exception as e:  # rede, timeout, JSON quebrado...
-            self.fila.put(("erro", f"Erro: {e}"))
+        except api_router.ErroRoteador as erro:
+            self.fila.put(("erro", str(erro)))
+        except Exception as erro:
+            self.fila.put(("erro", f"Erro de API: {type(erro).__name__}: {erro}"))
 
     def processar_fila(self):
         """Roda na thread principal; é o único lugar que mexe na interface."""
@@ -279,6 +316,10 @@ class App:
                 elif tipo == "trecho":
                     self.resposta += valor
                     self.escrever(valor, "ia")
+                elif tipo == "fonte":
+                    self.fonte_resposta = valor
+                elif tipo == "fallback":
+                    self.status.config(text=valor)
                 elif tipo == "fim":
                     self.historico.append({"role": "assistant", "content": self.resposta})
                     self.escrever("\n\n", "ia")
@@ -294,9 +335,15 @@ class App:
 
     def terminar(self):
         self.ocupado = False
-        self.status.config(
-            text="Enter envia · Shift+Enter nova linha · Ctrl+L limpa · Esc esconde"
-        )
+        if self.fonte_resposta:
+            nome = self.fonte_resposta["nome"]
+            modelo = self.fonte_resposta["modelo"]
+            fallback = " · fallback" if self.fonte_resposta.get("fallback") else ""
+            self.status.config(text=f"{nome} · {modelo}{fallback}")
+        else:
+            self.status.config(
+                text="Enter envia · Shift+Enter nova linha · Ctrl+L limpa · Esc esconde"
+            )
 
     def rodar(self):
         threading.Thread(target=servidor, args=(self.fila,), daemon=True).start()
@@ -307,6 +354,7 @@ class App:
                 os.remove(SOCKET)
             except OSError:
                 pass
+            self.roteador_api.fechar()
 
 
 def main():

@@ -17,8 +17,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Verificar sintaxe do Python
-        run: python3 -c "import ast; ast.parse(open('assistente_dev.py', encoding='utf-8').read()); print('sintaxe ok')"
+      - name: Verificar sintaxe e testes
+        run: |
+          python3 -m py_compile assistente.py assistente_dev.py api_router.py ui_theme.py stik_tools.py
+          python3 -m unittest -v test_api_router test_stik_tools
 
       - name: Verificar YAML do workflow
         run: python3 -c "import yaml; yaml.safe_load(open('.github/workflows/build.yml'))" 2>/dev/null || true
