@@ -1934,28 +1934,37 @@ class App:
 
 
 def pedir_alternar():
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        return False
+
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.connect(SOCKET); s.sendall(b"toggle"); return True
-    except OSError: return False
-    finally: s.close()
+        s.connect(SOCKET)
+        s.sendall(b"toggle")
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 
 
 def servidor(fila):
-    try: os.remove(SOCKET)
-    except OSError: pass
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        return
+
+    try:
+        os.remove(SOCKET)
+    except OSError:
+        pass
+
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(SOCKET); srv.listen(1)
+    srv.bind(SOCKET)
+    srv.listen(1)
     while True:
         conn, _ = srv.accept()
-        with conn: conn.recv(16)
+        with conn:
+            conn.recv(16)
         fila.put(("alternar", None))
 
 
 def main():
-    if pedir_alternar(): return
-    App().rodar()
-
-
-if __name__ == "__main__":
-    main()
