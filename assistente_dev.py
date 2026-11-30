@@ -1960,6 +1960,7 @@ def servidor(fila):
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(SOCKET)
     srv.listen(1)
+
     while True:
         conn, _ = srv.accept()
         with conn:
@@ -1968,3 +1969,6 @@ def servidor(fila):
 
 
 def main():
+    if pedir_alternar():
+        return
+    App().rodar()
