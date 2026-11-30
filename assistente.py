@@ -95,6 +95,9 @@ def salvar_chave(chave):
 
 def pedir_alternar():
     """Se já existe um assistente rodando, manda ele mostrar/esconder a janela."""
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        return False
+
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(SOCKET)
@@ -108,10 +111,14 @@ def pedir_alternar():
 
 def servidor(fila):
     """Fica escutando os avisos de 'alternar' vindos de novas execuções."""
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        return
+
     try:
         os.remove(SOCKET)
     except OSError:
         pass
+
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(SOCKET)
     srv.listen(1)
