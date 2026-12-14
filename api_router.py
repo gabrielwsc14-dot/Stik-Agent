@@ -27,9 +27,9 @@ PROVIDERS = {
         "nome": "Google Gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "chave_env": "GEMINI_API_KEY",
-        "modelo_padrao": "gemini-2.0-flash",
+        "modelo_padrao": "gemini-3.8-flash",
         "modelos_perfil": {
-            "rapido": "gemini-2.0-flash",
+            "rapido": "gemini-3.8-flash",
             "pesado": "gemini-2.5-pro",
         },
         "formato": "openai", "visao": True,
@@ -60,10 +60,10 @@ PROVIDERS = {
         "nome": "Groq",
         "base_url": "https://api.groq.com/openai/v1",
         "chave_env": "GROQ_API_KEY",
-        "modelo_padrao": "llama-3.3-70b-versatile",
+        "modelo_padrao": "openai/gpt-oss-120b",
         "modelos_perfil": {
-            "rapido": "llama-3.3-70b-versatile",
-            "pesado": "llama-3.3-70b-versatile",
+            "rapido": "openai/gpt-oss-20b",
+            "pesado": "openai/gpt-oss-120b",
         },
         "formato": "openai", "visao": False,
         "como_obter": "https://console.groq.com/keys", "prefixo": "gsk_",
@@ -107,7 +107,7 @@ TIMEOUTS = {
     "pesado": (6, 25),
 }
 PERFIS = {"auto", "rapido", "pesado"}
-ERROS_RECUPERAVEIS_HTTP = {401, 403, 408, 409, 425, 429, 500, 502, 503, 504}
+ERROS_RECUPERAVEIS_HTTP = {401, 403, 404, 408, 409, 425, 429, 500, 502, 503, 504}
 
 
 def normalizar_config(dados=None, environ=None):
@@ -135,6 +135,22 @@ def normalizar_config(dados=None, environ=None):
             modelos[provider] = config["modelo"].strip()
     modelos_perfil = config.get("modelos_perfil")
     modelos_perfil = modelos_perfil if isinstance(modelos_perfil, dict) else {}
+    modelos_perfil = {
+        perfil: dict(modelos_perfil.get(perfil, {}))
+        if isinstance(modelos_perfil.get(perfil), dict) else {}
+        for perfil in ("rapido", "pesado")
+    }
+    if modelos.get("google") == "gemini-2.0-flash":
+        modelos["google"] = PROVIDERS["google"]["modelo_padrao"]
+    for perfil in ("rapido", "pesado"):
+        if modelos_perfil[perfil].get("google") == "gemini-2.0-flash":
+            modelos_perfil[perfil]["google"] = PROVIDERS["google"]["modelo_padrao"]
+    # Modelos desligados pelo provedor: migra a config salva para o padrao novo.
+    if modelos.get("groq") == "llama-3.3-70b-versatile":
+        modelos["groq"] = PROVIDERS["groq"]["modelo_padrao"]
+    for perfil in ("rapido", "pesado"):
+        if modelos_perfil[perfil].get("groq") == "llama-3.3-70b-versatile":
+            modelos_perfil[perfil]["groq"] = PROVIDERS["groq"]["modelos_perfil"][perfil]
     roteador = config.get("roteador")
     roteador = dict(roteador) if isinstance(roteador, dict) else {}
     prioridade = roteador.get("prioridade", [])
@@ -145,11 +161,7 @@ def normalizar_config(dados=None, environ=None):
         "provider": provider,
         "chaves": chaves,
         "modelos": modelos,
-        "modelos_perfil": {
-            perfil: dict(modelos_perfil.get(perfil, {}))
-            if isinstance(modelos_perfil.get(perfil), dict) else {}
-            for perfil in ("rapido", "pesado")
-        },
+        "modelos_perfil": modelos_perfil,
         "perfil": config.get("perfil")
         if isinstance(config.get("perfil"), str) and config["perfil"] in PERFIS
         else "auto",
