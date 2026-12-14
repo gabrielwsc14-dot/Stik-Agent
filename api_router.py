@@ -62,7 +62,7 @@ PROVIDERS = {
         "chave_env": "GROQ_API_KEY",
         "modelo_padrao": "openai/gpt-oss-120b",
         "modelos_perfil": {
-            "rapido": "openai/gpt-oss-20b",
+            "rapido": "openai/gpt-oss-120b",
             "pesado": "openai/gpt-oss-120b",
         },
         "formato": "openai", "visao": False,
@@ -321,6 +321,10 @@ def _montar_requisicao(candidato, mensagens, extra):
             "max_tokens": 2048,
             "temperature": 0.5,
         }
+        # gpt-oss na Groq as vezes tenta chamar ferramentas internas sozinho
+        # ("Tool choice is none, but model called a tool"); raciocinio baixo evita.
+        if "groq.com" in candidato.base_url and candidato.modelo.startswith("openai/gpt-oss"):
+            corpo["reasoning_effort"] = "low"
         url = candidato.base_url.rstrip("/") + "/chat/completions"
         headers = {
             "Authorization": f"Bearer {candidato.chave}",
