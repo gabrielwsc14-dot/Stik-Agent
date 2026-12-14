@@ -1971,3 +1971,7 @@ def main():
     if pedir_alternar():
         return
     App().rodar()
+
+
+if __name__ == "__main__":
+    main()
